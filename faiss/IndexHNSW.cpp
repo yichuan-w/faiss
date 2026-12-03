@@ -8,10 +8,12 @@
 #include <faiss/IndexHNSW.h>
 
 #include <omp.h>
+#include <atomic>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
 
 #include <limits>
@@ -365,6 +367,10 @@ void hnsw_search(
 
     for (idx_t i0 = 0; i0 < n; i0 += check_period) {
         idx_t i1 = std::min(i0 + check_period, n);
+        // An exception must not leave the parallel region (std::terminate):
+        // keep the first one, skip the remaining queries, rethrow it below.
+        std::exception_ptr ex;
+        std::atomic<bool> interrupt{false};
 
 #pragma omp parallel if (i1 - i0 > 1)
         {
@@ -389,21 +395,37 @@ void hnsw_search(
 #pragma omp for reduction(+ : n1, n2, ndis, nhops, total_fetches_accum) \
         schedule(guided)
             for (idx_t i = i0; i < i1; i++) {
-                res.begin(i);
-                dis->set_query(x + i * index->d);
+                if (interrupt.load(std::memory_order_relaxed)) {
+                    continue;
+                }
+                try {
+                    res.begin(i);
+                    dis->set_query(x + i * index->d);
 
-                HNSWStats stats = hnsw.search(*dis, res, vt, params, index);
-                n1 += stats.n1;
-                n2 += stats.n2;
-                ndis += stats.ndis;
-                nhops += stats.nhops;
+                    HNSWStats stats = hnsw.search(*dis, res, vt, params, index);
+                    n1 += stats.n1;
+                    n2 += stats.n2;
+                    ndis += stats.ndis;
+                    nhops += stats.nhops;
 
-                // ---- Addition: Accumulate fetch count ----
-                total_fetches_accum += dis->get_fetch_count();
-                // ---- End Addition ----
+                    // ---- Addition: Accumulate fetch count ----
+                    total_fetches_accum += dis->get_fetch_count();
+                    // ---- End Addition ----
 
-                res.end();
+                    res.end();
+                } catch (...) {
+#pragma omp critical(hnsw_search_exception)
+                    {
+                        if (!ex) {
+                            ex = std::current_exception();
+                        }
+                    }
+                    interrupt = true;
+                }
             }
+        }
+        if (ex) {
+            std::rethrow_exception(ex);
         }
 
         // ---- Addition: Update the index's total count ----

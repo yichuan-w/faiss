@@ -8,6 +8,7 @@
 #include <faiss/IndexHNSW.h>
 
 #include <omp.h>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -91,6 +92,43 @@ void* acquire_shared_zmq_context() {
         return nullptr;
     }
     return ctx;
+}
+
+// zmq_send and zmq_msg_recv fail with EINTR when a signal (Ctrl-C, a Python
+// signal handler) interrupts their wait; the request is still pending, so
+// retry. Each retry waits only for what is left of timeout_ms, so signals
+// cannot extend the wait.
+template <typename ZmqCall>
+int retry_on_eintr(
+        void* socket,
+        int timeout_option,
+        int timeout_ms,
+        ZmqCall call) {
+    const auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(timeout_ms);
+    int rc;
+    while ((rc = call()) < 0 && zmq_errno() == EINTR) {
+        const int left_ms = static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                        deadline - std::chrono::steady_clock::now())
+                        .count());
+        if (left_ms <= 0) {
+            errno = EAGAIN;
+            break;
+        }
+        zmq_setsockopt(socket, timeout_option, &left_ms, sizeof(left_ms));
+    }
+    return rc;
+}
+
+// zmq_connect fails with EINTR when a signal arrives while it checks the
+// socket's pending commands, before it connects, so retry it.
+int connect_retrying_eintr(void* socket, const std::string& endpoint) {
+    int rc;
+    do {
+        rc = zmq_connect(socket, endpoint.c_str());
+    } while (rc != 0 && zmq_errno() == EINTR);
+    return rc;
 }
 } // namespace
 
@@ -336,8 +374,12 @@ bool fetch_embeddings_zmq(
     int timeout = 30000;
     zmq_setsockopt(socket, ZMQ_RCVTIMEO, &timeout, sizeof(timeout));
     zmq_setsockopt(socket, ZMQ_SNDTIMEO, &timeout, sizeof(timeout));
+    // Drop an undelivered request on close; the default (wait forever) keeps
+    // the socket and its file descriptors alive when the server is gone.
+    int linger = 0;
+    zmq_setsockopt(socket, ZMQ_LINGER, &linger, sizeof(linger));
     std::string endpoint = "tcp://127.0.0.1:" + std::to_string(zmq_port);
-    if (zmq_connect(socket, endpoint.c_str()) != 0) {
+    if (connect_retrying_eintr(socket, endpoint) != 0) {
         // fprintf(stderr,
         //         "[fetch_zmq] zmq_connect failed: %s\n",
         //         zmq_strerror(zmq_errno()));
@@ -349,7 +391,9 @@ bool fetch_embeddings_zmq(
         return false;
     }
 
-    if (zmq_send(socket, req_str.data(), req_str.size(), 0) < 0) {
+    if (retry_on_eintr(socket, ZMQ_SNDTIMEO, timeout, [&] {
+            return zmq_send(socket, req_str.data(), req_str.size(), 0);
+        }) < 0) {
         int err = zmq_errno();
         std::cerr << "[ZMQ] fetch_embeddings send failed: " << err << " ("
                   << zmq_strerror(err) << ")" << std::endl;
@@ -362,7 +406,9 @@ bool fetch_embeddings_zmq(
 
     zmq_msg_t response;
     zmq_msg_init(&response);
-    if (zmq_msg_recv(&response, socket, 0) < 0) {
+    if (retry_on_eintr(socket, ZMQ_RCVTIMEO, timeout, [&] {
+            return zmq_msg_recv(&response, socket, 0);
+        }) < 0) {
         int err = zmq_errno();
         std::cerr << "[ZMQ] fetch_embeddings recv failed: " << err << " ("
                   << zmq_strerror(err) << ")" << std::endl;
@@ -380,9 +426,17 @@ bool fetch_embeddings_zmq(
     // printf("[fetch_zmq] Raw response bytes (first %d): ",
     //        (int)std::min((size_t)64, resp_size));
 
-    msgpack::object_handle oh = msgpack::unpack(resp_data, resp_size);
-    msgpack::object obj = oh.get();
-    obj.convert(resp_msgpack); // Convert msgpack object to our struct
+    try {
+        msgpack::object_handle oh = msgpack::unpack(resp_data, resp_size);
+        msgpack::object obj = oh.get();
+        obj.convert(resp_msgpack); // Convert msgpack object to our struct
+    } catch (const std::exception& e) {
+        std::cerr << "MessagePack unpack failed for embedding response: "
+                  << e.what() << std::endl;
+        zmq_msg_close(&response);
+        zmq_close(socket);
+        return false;
+    }
     // for (size_t k = 0; k < std::min((size_t)64, resp_size); ++k)
     //     printf("%02x ", (unsigned char)resp_data[k]);
     // printf("\n");
@@ -449,6 +503,8 @@ bool fetch_embeddings_zmq(
         //         "!!! [fetch_zmq] ERROR: Final check confirms NaN values in
         //         parsed embeddings_data! First requested ID: %u !!!\n",
         //         node_ids.empty() ? 0 : node_ids[0]);
+        zmq_msg_close(&response);
+        zmq_close(socket);
         return false; // Decide whether to fail here
     } else {
         // printf("[fetch_zmq] Final check confirms embeddings data appears
@@ -552,8 +608,12 @@ bool fetch_distances_zmq(
     int timeout = 30000;
     zmq_setsockopt(socket, ZMQ_RCVTIMEO, &timeout, sizeof(timeout));
     zmq_setsockopt(socket, ZMQ_SNDTIMEO, &timeout, sizeof(timeout));
+    // Drop an undelivered request on close; the default (wait forever) keeps
+    // the socket and its file descriptors alive when the server is gone.
+    int linger = 0;
+    zmq_setsockopt(socket, ZMQ_LINGER, &linger, sizeof(linger));
     std::string endpoint = "tcp://127.0.0.1:" + std::to_string(zmq_port);
-    if (zmq_connect(socket, endpoint.c_str()) != 0) {
+    if (connect_retrying_eintr(socket, endpoint) != 0) {
         int err = zmq_errno();
         std::cerr << "[ZMQ] zmq_connect(" << endpoint
                   << ") failed: " << err << " (" << zmq_strerror(err)
@@ -562,7 +622,9 @@ bool fetch_distances_zmq(
         return false;
     }
 
-    if (zmq_send(socket, req_str.data(), req_str.size(), 0) < 0) {
+    if (retry_on_eintr(socket, ZMQ_SNDTIMEO, timeout, [&] {
+            return zmq_send(socket, req_str.data(), req_str.size(), 0);
+        }) < 0) {
         int err = zmq_errno();
         std::cerr << "[ZMQ] zmq_send failed: " << err << " ("
                   << zmq_strerror(err) << ")" << std::endl;
@@ -572,7 +634,9 @@ bool fetch_distances_zmq(
 
     zmq_msg_t response;
     zmq_msg_init(&response);
-    if (zmq_msg_recv(&response, socket, 0) < 0) {
+    if (retry_on_eintr(socket, ZMQ_RCVTIMEO, timeout, [&] {
+            return zmq_msg_recv(&response, socket, 0);
+        }) < 0) {
         int err = zmq_errno();
         std::cerr << "[ZMQ] zmq_msg_recv failed: " << err << " ("
                   << zmq_strerror(err) << ")" << std::endl;
